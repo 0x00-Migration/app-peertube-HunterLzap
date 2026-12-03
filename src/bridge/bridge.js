@@ -3,6 +3,169 @@
   if (window.__acdeBridgeInitialized) return;
   window.__acdeBridgeInitialized = true;
 
+  // ==========================================================================
+  // 运行时垫片（必须最先安装）：libacde 渲染器缺失以下浏览器 API，导致
+  //   - 上传预览：FileReader.readAsDataURL is not a function
+  //   - 建频道页 / 懒加载组件：this.observer.observe is not a function（渲染崩溃）
+  // readAsDataURL 必须返回【真实 data URL】而非空实现；IO/RO 补齐
+  // observe/unobserve/disconnect（并异步回调一次，避免崩溃同时让懒加载生效）。
+  // a11y 的 MutationObserver 仍由下方 __zone_symbol__MutationObserver 兜底，互不影响。
+  // ==========================================================================
+  (function installRuntimeShims() {
+    function safeSet(obj, key, val) {
+      try {
+        Object.defineProperty(obj, key, { value: val, configurable: true, writable: true, enumerable: true });
+      } catch {
+        try { obj[key] = val; } catch {}
+      }
+    }
+
+    const B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+    function bytesToBase64(bytes) {
+      let out = '';
+      let i = 0;
+      for (; i + 2 < bytes.length; i += 3) {
+        const n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+        out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + B64[n & 63];
+      }
+      const rem = bytes.length - i;
+      if (rem === 1) {
+        const n = bytes[i] << 16;
+        out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + '==';
+      } else if (rem === 2) {
+        const n = (bytes[i] << 16) | (bytes[i + 1] << 8);
+        out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + '=';
+      }
+      return out;
+    }
+
+    function readBlobAsArrayBuffer(blob) {
+      if (blob && typeof blob.arrayBuffer === 'function') return blob.arrayBuffer();
+      return Promise.reject(new Error('Blob.arrayBuffer 不可用'));
+    }
+    function readBlobAsText(blob) {
+      if (blob && typeof blob.text === 'function') return blob.text();
+      return readBlobAsArrayBuffer(blob).then((buf) => new TextDecoder().decode(new Uint8Array(buf)));
+    }
+    function readBlobAsDataUrl(blob) {
+      return readBlobAsArrayBuffer(blob).then((buf) => {
+        const bytes = new Uint8Array(buf);
+        const type = (blob && blob.type) || 'application/octet-stream';
+        return `data:${type};base64,${bytesToBase64(bytes)}`;
+      });
+    }
+
+    function makeEvent(type, target) {
+      let evt;
+      try { evt = new Event(type); } catch { evt = { type, target, currentTarget: target }; }
+      try { if (evt.target == null) evt.target = target; } catch {}
+      return evt;
+    }
+
+    function wire(reader, promise) {
+      safeSet(reader, 'readyState', 1);
+      let settled = false;
+      const finish = (ok, result, error) => {
+        if (settled) return;
+        settled = true;
+        safeSet(reader, 'readyState', 2);
+        safeSet(reader, 'result', ok ? result : null);
+        safeSet(reader, 'error', ok ? null : (error || new Error('文件读取失败')));
+        const type = ok ? 'load' : 'error';
+        const evt = makeEvent(type, reader);
+        try { if (typeof reader['on' + type] === 'function') reader['on' + type](evt); } catch {}
+        try { if (typeof reader.onloadend === 'function') reader.onloadend(makeEvent('loadend', reader)); } catch {}
+        try {
+          if (typeof reader.dispatchEvent === 'function') {
+            reader.dispatchEvent(makeEvent(type, reader));
+            reader.dispatchEvent(makeEvent('loadend', reader));
+          }
+        } catch {}
+      };
+      promise.then((value) => finish(true, value, null), (err) => finish(false, null, err));
+    }
+
+    // 1) FileReader.readAsDataURL（缺失时以真实 data URL 补齐）
+    try {
+      const FR = typeof FileReader !== 'undefined' ? FileReader : null;
+      if (FR && typeof FR.prototype.readAsDataURL !== 'function') {
+        FR.prototype.readAsDataURL = function readAsDataURL(blob) { wire(this, readBlobAsDataUrl(blob)); };
+      } else if (!FR) {
+        class AcdeFileReader {
+          constructor() { safeSet(this, 'readyState', 0); safeSet(this, 'result', null); safeSet(this, 'error', null); this.__listeners = {}; }
+          addEventListener(type, fn) { (this.__listeners[type] = this.__listeners[type] || []).push(fn); }
+          removeEventListener(type, fn) { const a = this.__listeners[type]; if (a) { const i = a.indexOf(fn); if (i >= 0) a.splice(i, 1); } }
+          dispatchEvent(evt) { const a = this.__listeners[evt && evt.type]; if (a) for (const fn of a) { try { fn(evt); } catch {} } return true; }
+          abort() {}
+          readAsDataURL(blob) { wire(this, readBlobAsDataUrl(blob)); }
+          readAsArrayBuffer(blob) { wire(this, readBlobAsArrayBuffer(blob)); }
+          readAsText(blob) { wire(this, readBlobAsText(blob)); }
+        }
+        try { window.FileReader = AcdeFileReader; globalThis.FileReader = AcdeFileReader; } catch {}
+      }
+    } catch (err) {
+      console.warn('[acde-bridge] FileReader.readAsDataURL 垫片安装失败:', err);
+    }
+
+    // 2) IntersectionObserver（缺失 observe 时补齐；异步回调一次 isIntersecting=true）
+    try {
+      const needsIO = typeof IntersectionObserver !== 'function' || typeof IntersectionObserver.prototype.observe !== 'function';
+      if (needsIO) {
+        class AcdeIntersectionObserver {
+          constructor(callback) { this.__cb = typeof callback === 'function' ? callback : () => {}; this.__targets = new Set(); }
+          observe(target) {
+            if (!target) return;
+            this.__targets.add(target);
+            const self = this;
+            Promise.resolve().then(() => {
+              if (!self.__targets.has(target)) return;
+              let rect = { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0, x: 0, y: 0 };
+              try { if (typeof target.getBoundingClientRect === 'function') rect = target.getBoundingClientRect(); } catch {}
+              const entry = { target, isIntersecting: true, intersectionRatio: 1, boundingClientRect: rect, intersectionRect: rect, rootBounds: null, time: (typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now()) };
+              try { self.__cb([entry], self); } catch {}
+            });
+          }
+          unobserve(target) { this.__targets.delete(target); }
+          disconnect() { this.__targets.clear(); }
+          takeRecords() { return []; }
+        }
+        try { window.IntersectionObserver = AcdeIntersectionObserver; } catch {}
+        if (typeof IntersectionObserver === 'undefined') { try { globalThis.IntersectionObserver = AcdeIntersectionObserver; } catch {} }
+      }
+    } catch (err) {
+      console.warn('[acde-bridge] IntersectionObserver 垫片安装失败:', err);
+    }
+
+    // 3) ResizeObserver（缺失 observe 时补齐；异步回调一次）
+    try {
+      const needsRO = typeof ResizeObserver !== 'function' || typeof ResizeObserver.prototype.observe !== 'function';
+      if (needsRO) {
+        class AcdeResizeObserver {
+          constructor(callback) { this.__cb = typeof callback === 'function' ? callback : () => {}; this.__targets = new Set(); }
+          observe(target) {
+            if (!target) return;
+            this.__targets.add(target);
+            const self = this;
+            Promise.resolve().then(() => {
+              if (!self.__targets.has(target)) return;
+              let rect = { top: 0, left: 0, bottom: 0, right: 0, width: 0, height: 0, x: 0, y: 0 };
+              try { if (typeof target.getBoundingClientRect === 'function') rect = target.getBoundingClientRect(); } catch {}
+              const size = [{ inlineSize: rect.width || 0, blockSize: rect.height || 0 }];
+              const entry = { target, contentRect: rect, borderBoxSize: size, contentBoxSize: size, devicePixelContentBoxSize: size };
+              try { self.__cb([entry], self); } catch {}
+            });
+          }
+          unobserve(target) { this.__targets.delete(target); }
+          disconnect() { this.__targets.clear(); }
+        }
+        try { window.ResizeObserver = AcdeResizeObserver; } catch {}
+        if (typeof ResizeObserver === 'undefined') { try { globalThis.ResizeObserver = AcdeResizeObserver; } catch {} }
+      }
+    } catch (err) {
+      console.warn('[acde-bridge] ResizeObserver 垫片安装失败:', err);
+    }
+  })();
+
   const STYLE_ID = '__acde-bridge-styles';
   const MAX_RECENT_ERRORS = 50;
   const recentErrors = [];

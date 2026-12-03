@@ -488,7 +488,7 @@ async function buildPeerTubeClient(pnpmCmd: string[], buildAllLocales: boolean):
 /**
  * Remove files matching a predicate recursively under `rootDir`.
  */
-function pruneTree(
+export function pruneTree(
   rootDir: string,
   options: { pruneMapsAndDecls?: boolean; isNodeModules?: boolean; targetPlatform?: TargetPlatform }
 ): void {
@@ -543,6 +543,13 @@ function shouldPruneNodeModuleName(
   parentDir: string,
   targetPlatform: TargetPlatform
 ): boolean {
+  // A `node_modules/.bin` shim directory must never ship: it is build-time only and is
+  // not needed at runtime. Linux pnpm creates its entries as symlinks, which the
+  // zero-symlink packaging guarantee (verifyPeerTubeDist) rejects. Remove it at EVERY
+  // nesting depth under node_modules, not just the top level.
+  if (entryName === '.bin') {
+    return true;
+  }
   if (OPTIONAL_TORRENT_NATIVE_PACKAGES.has(entryName) || BANNED_NATIVE_PACKAGES.has(entryName)) {
     return true;
   }
@@ -829,7 +836,9 @@ async function main(): Promise<void> {
   );
 }
 
-main().catch((err) => {
-  console.error('[prepare-peertube] ERROR:', err instanceof Error ? err.message : err);
-  process.exit(1);
-});
+if (import.meta.main) {
+  main().catch((err) => {
+    console.error('[prepare-peertube] ERROR:', err instanceof Error ? err.message : err);
+    process.exit(1);
+  });
+}

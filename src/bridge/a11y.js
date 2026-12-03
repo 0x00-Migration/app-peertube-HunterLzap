@@ -257,7 +257,7 @@ function enhanceLoginFlow() {
   }
 
   for (const input of document.querySelectorAll(
-    'input#password, input[autocomplete="current-password"], my-input-text[formcontrolname="password"] input, form input[type="password"]'
+    'input#password, input[autocomplete="current-password"], my-input-text[inputid="password"] input, my-input-text[formcontrolname="password"] input, form input[type="password"]'
   )) {
     ensureLabelAssociation(input, '密码');
     const group = input.closest('.input-group');
@@ -272,7 +272,9 @@ function enhanceLoginFlow() {
   }
 
   const loginForms = new Set();
-  for (const form of document.querySelectorAll('form[pluginselectorid="login-form"]')) {
+  for (const form of document.querySelectorAll(
+    'form[pluginselectorid="login-form"], form#plugin-selector-login-form, #plugin-selector-login-form'
+  )) {
     loginForms.add(form);
   }
   for (const userField of document.querySelectorAll('input#username, input[autocomplete="username"]')) {

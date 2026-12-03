@@ -1043,10 +1043,52 @@ export function initAddonsPanel() {
     }
   }
 
+  async function resolveMyAccountPlaylistEndpoint() {
+    try {
+      const res = await apiFetch('/api/v1/users/me');
+      if (!res.ok) return null;
+      const me = await res.json();
+      const account = me && me.account ? me.account : null;
+      if (!account) return null;
+      const nameWithHost = typeof account.nameWithHost === 'string' && account.nameWithHost
+        ? account.nameWithHost
+        : (account.name && account.host ? `${account.name}@${account.host}` : '');
+      if (!nameWithHost) return null;
+      return `/api/v1/accounts/${encodeURIComponent(nameWithHost)}/video-playlists?count=50&sort=-updatedAt&includeCollaborations=true`;
+    } catch {
+      return null;
+    }
+  }
+
   async function loadAvailablePlaylists() {
-    const endpoints = getOAuthHeader()
-      ? ['/api/v1/users/me/video-playlists?count=50', '/api/v1/video-playlists?count=50']
-      : ['/api/v1/video-playlists?count=50'];
+    const endpoints = [];
+    if (getOAuthHeader()) {
+      const mine = await resolveMyAccountPlaylistEndpoint();
+      if (mine) endpoints.push(mine);
+    }
+    // 兜底：公共播放列表（未登录，或账户端点不可用时）
+    endpoints.push('/api/v1/video-playlists?count=50');
+
+    function renderList(list) {
+      const currentVal = playlistIdInput.value.trim();
+      playlistSelect.replaceChildren();
+      const placeholderOpt = document.createElement('option');
+      placeholderOpt.value = '';
+      placeholderOpt.textContent = list.length > 0 ? '选择播放列表' : '暂无可选播放列表';
+      playlistSelect.appendChild(placeholderOpt);
+
+      for (const pl of list) {
+        const val = String(pl.shortUUID || pl.uuid || pl.id || '');
+        if (!val) continue;
+        const opt = document.createElement('option');
+        opt.value = val;
+        opt.textContent = pl.displayName || val;
+        if (currentVal && (currentVal === val || currentVal === String(pl.id) || currentVal === pl.uuid)) {
+          opt.selected = true;
+        }
+        playlistSelect.appendChild(opt);
+      }
+    }
 
     for (const endpoint of endpoints) {
       try {
@@ -1054,25 +1096,7 @@ export function initAddonsPanel() {
         if (!res.ok) continue;
         const payload = await res.json();
         const list = Array.isArray(payload?.data) ? payload.data : [];
-        const currentVal = playlistIdInput.value.trim();
-
-        playlistSelect.replaceChildren();
-        const placeholderOpt = document.createElement('option');
-        placeholderOpt.value = '';
-        placeholderOpt.textContent = list.length > 0 ? '选择播放列表' : '暂无可选播放列表';
-        playlistSelect.appendChild(placeholderOpt);
-
-        for (const pl of list) {
-          const val = String(pl.shortUUID || pl.uuid || pl.id || '');
-          if (!val) continue;
-          const opt = document.createElement('option');
-          opt.value = val;
-          opt.textContent = pl.displayName || val;
-          if (currentVal && (currentVal === val || currentVal === String(pl.id) || currentVal === pl.uuid)) {
-            opt.selected = true;
-          }
-          playlistSelect.appendChild(opt);
-        }
+        renderList(list);
         return;
       } catch {}
     }
