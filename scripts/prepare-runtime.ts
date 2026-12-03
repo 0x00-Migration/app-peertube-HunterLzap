@@ -96,7 +96,10 @@ async function ensureCachedDownload(spec: ArtifactSpec): Promise<string> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
-      const response = await fetch(spec.url, { redirect: 'follow' });
+      const response = await fetch(spec.url, {
+        redirect: 'follow',
+        signal: AbortSignal.timeout(300_000),
+      });
       if (!response.ok || !response.body) {
         throw new Error(`HTTP ${response.status} ${response.statusText}`);
       }
@@ -211,7 +214,11 @@ function shouldKeepPostgresRelativePath(relPath: string): boolean {
     if (!sub || sub.startsWith('doc/')) return false;
     if (sub.startsWith('extension/')) {
       const extFile = sub.slice('extension/'.length);
-      return extFile.startsWith('pg_trgm') || extFile.startsWith('unaccent');
+      return (
+        extFile.startsWith('pg_trgm') ||
+        extFile.startsWith('unaccent') ||
+        extFile.startsWith('plpgsql')
+      );
     }
     if (
       sub.startsWith('timezone/') ||
@@ -521,6 +528,7 @@ function verifyPostgres(): string[] {
     : join(pgDir, 'share');
   for (const shareRel of [
     'postgres.bki',
+    join('extension', 'plpgsql.control'),
     join('extension', 'pg_trgm.control'),
     join('extension', 'unaccent.control'),
     join('tsearch_data', 'unaccent.rules'),
@@ -572,6 +580,15 @@ function printSizeReport(): void {
   );
 }
 
+function hasMatchingStamp(component: ArtifactSpec['id']): boolean {
+  const stampPath = join(RUNTIME_BINS_DIR, component, '.prepared.sha256');
+  try {
+    return readFileSync(stampPath, 'utf8').trim() === ARTIFACTS[component].sha256;
+  } catch {
+    return false;
+  }
+}
+
 async function main(): Promise<void> {
   const args = new Set(process.argv.slice(2));
   const verifyOnly = args.has('--verify-only');
@@ -591,17 +608,32 @@ async function main(): Promise<void> {
     return;
   }
 
+  const pgReady = !force && hasMatchingStamp('postgres') && verifyPostgres().length === 0;
+  const redisReady = !force && hasMatchingStamp('redis') && verifyRedis().length === 0;
+  const ffmpegReady = !force && hasMatchingStamp('ffmpeg') && verifyFfmpeg().length === 0;
+
+  if (pgReady && redisReady && ffmpegReady) {
+    console.log('[skip] All Linux x86_64 runtime binaries already prepared and verified.');
+    printSizeReport();
+    return;
+  }
+
   mkdirSync(RUNTIME_BINS_DIR, { recursive: true });
 
   const [pgCache, redisCache, ffmpegCache] = await Promise.all([
-    ensureCachedDownload(ARTIFACTS.postgres),
-    ensureCachedDownload(ARTIFACTS.redis),
-    ensureCachedDownload(ARTIFACTS.ffmpeg),
+    pgReady ? Promise.resolve('') : ensureCachedDownload(ARTIFACTS.postgres),
+    redisReady ? Promise.resolve('') : ensureCachedDownload(ARTIFACTS.redis),
+    ffmpegReady ? Promise.resolve('') : ensureCachedDownload(ARTIFACTS.ffmpeg),
   ]);
 
-  await preparePostgres(pgCache, force);
-  await prepareRedis(redisCache, force);
-  await prepareFfmpeg(ffmpegCache, force);
+  if (!pgReady) await preparePostgres(pgCache, force);
+  else console.log('[skip] postgres already prepared and verified');
+
+  if (!redisReady) await prepareRedis(redisCache, force);
+  else console.log('[skip] redis already prepared and verified');
+
+  if (!ffmpegReady) await prepareFfmpeg(ffmpegCache, force);
+  else console.log('[skip] ffmpeg/ffprobe already prepared and verified');
 
   const errors = [...verifyPostgres(), ...verifyRedis(), ...verifyFfmpeg()];
   if (errors.length > 0) {

@@ -6,7 +6,10 @@
   "icon": "video-x-generic",
   "entry": "/",
   "size": [1280, 800],
-  "capabilities": {},
+  "capabilities": {
+    "open": true,
+    "openFiles": true
+  },
   "optional": [],
   "services": [],
   "requests": [],
@@ -17,7 +20,211 @@
     "files": [
       "peertube-dist",
       "runtime-bins/linux-x64",
-      "src/bridge/bridge.js"
+      "src/bridge"
     ]
-  }
+  },
+  "actions": [
+    {
+      "name": "list_videos",
+      "description": "Search or list local PeerTube videos (optionally filtered by query or current user).",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "query": {
+            "type": "string",
+            "description": "Optional search keyword"
+          },
+          "count": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 50,
+            "description": "Maximum number of videos to return (default 15)"
+          },
+          "mine": {
+            "type": "boolean",
+            "description": "Only list videos uploaded by the current logged-in user"
+          }
+        },
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "total": { "type": "integer" },
+          "videos": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": { "type": "integer" },
+                "uuid": { "type": "string" },
+                "name": { "type": "string" },
+                "state": { "type": "string" },
+                "duration": { "type": "number" },
+                "url": { "type": "string" }
+              }
+            }
+          }
+        },
+        "required": ["total", "videos"]
+      },
+      "annotations": {
+        "readOnly": true
+      }
+    },
+    {
+      "name": "get_video_status",
+      "description": "Get a video's transcoding status, available direct MP4 web-video files, and playback URL.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "videoId": {
+            "type": ["string", "integer"],
+            "description": "Video numeric ID, UUID, or shortUUID"
+          }
+        },
+        "required": ["videoId"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "uuid": { "type": "string" },
+          "name": { "type": "string" },
+          "stateId": { "type": "integer" },
+          "stateLabel": { "type": "string" },
+          "isWebVideoReady": { "type": "boolean" },
+          "mp4Files": {
+            "type": "array",
+            "items": { "type": "object" }
+          },
+          "url": { "type": "string" }
+        },
+        "required": ["id", "name", "stateLabel", "isWebVideoReady", "mp4Files"]
+      },
+      "annotations": {
+        "readOnly": true
+      }
+    },
+    {
+      "name": "create_channel",
+      "description": "Create a new PeerTube video channel for the current logged-in user.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z0-9_]+$",
+            "description": "Unique channel slug (lowercase letters, digits, underscores)"
+          },
+          "displayName": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Channel display name"
+          },
+          "description": {
+            "type": "string",
+            "description": "Optional channel description"
+          }
+        },
+        "required": ["name", "displayName"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "id": { "type": "integer" },
+          "name": { "type": "string" },
+          "displayName": { "type": "string" },
+          "url": { "type": "string" }
+        },
+        "required": ["id", "name", "displayName", "url"]
+      },
+      "annotations": {
+        "destructive": false
+      }
+    },
+    {
+      "name": "manage_playlist",
+      "description": "Create a playlist or add/remove a video in an existing playlist.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "mode": {
+            "type": "string",
+            "enum": ["create", "add_video", "remove_video"],
+            "description": "Operation mode"
+          },
+          "playlistId": {
+            "type": ["string", "integer"],
+            "description": "Target playlist ID (required for add_video and remove_video)"
+          },
+          "displayName": {
+            "type": "string",
+            "description": "Playlist display name (required for create)"
+          },
+          "videoId": {
+            "type": ["string", "integer"],
+            "description": "Video ID or UUID (required for add_video and remove_video)"
+          },
+          "privacy": {
+            "type": "integer",
+            "description": "Playlist privacy level (1=Public, 2=Unlisted, 3=Private)"
+          },
+          "videoChannelId": {
+            "type": "integer",
+            "description": "Optional owner video channel ID when creating a playlist"
+          }
+        },
+        "required": ["mode"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "playlistId": { "type": ["string", "integer"] },
+          "displayName": { "type": "string" },
+          "mode": { "type": "string" },
+          "updated": { "type": "boolean" }
+        },
+        "required": ["playlistId", "mode", "updated"]
+      },
+      "annotations": {
+        "destructive": false
+      }
+    },
+    {
+      "name": "post_comment",
+      "description": "Post a comment on a PeerTube video as the current logged-in user.",
+      "inputSchema": {
+        "type": "object",
+        "properties": {
+          "videoId": {
+            "type": ["string", "integer"],
+            "description": "Target video ID, UUID, or shortUUID"
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Comment text"
+          }
+        },
+        "required": ["videoId", "text"],
+        "additionalProperties": false
+      },
+      "outputSchema": {
+        "type": "object",
+        "properties": {
+          "commentId": { "type": "integer" },
+          "text": { "type": "string" },
+          "createdAt": { "type": "string" }
+        },
+        "required": ["commentId", "text", "createdAt"]
+      },
+      "annotations": {
+        "destructive": false
+      }
+    }
+  ]
 }

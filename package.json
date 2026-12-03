@@ -8,7 +8,9 @@
     "check": "acdev check",
     "prepare:runtime": "bun run scripts/prepare-runtime.ts",
     "prepare:peertube": "bun run scripts/prepare-peertube.ts",
-    "prebuild": "bun run scripts/prepare-runtime.ts --verify-only && bun run scripts/prepare-peertube.ts --verify-only"
+    "prepare:dev-win": "bun run scripts/prepare-dev-win.ts",
+    "smoke:linux": "bun run scripts/smoke-linux.ts",
+    "prebuild": "bun run prepare:runtime && bun run prepare:peertube"
   },
   "devDependencies": {
     "@acde/api": "file:./.acde-sdk"

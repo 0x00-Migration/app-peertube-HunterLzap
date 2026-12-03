@@ -1,0 +1,81 @@
+diff --git a/client/angular.json b/client/angular.json
+index 091ff0d..b705c4e 100644
+--- a/client/angular.json
++++ b/client/angular.json
+@@ -269,6 +269,13 @@
+                 }
+               ]
+             },
++            "en-zh-only": {
++              "localize": [
++                "en",
++                "zh-Hans"
++              ],
++              "serviceWorker": false
++            },
+             "ar-locale": {
+               "localize": [
+                 "ar"
+diff --git a/server/core/controllers/client.ts b/server/core/controllers/client.ts
+index fce3a99..aff34e0 100644
+--- a/server/core/controllers/client.ts
++++ b/server/core/controllers/client.ts
+@@ -7,7 +7,7 @@ import { CONFIG } from '@server/initializers/config.js'
+ import { Hooks } from '@server/lib/plugins/hooks.js'
+ import { getServerActor } from '@server/models/application/application.js'
+ import express from 'express'
+-import { constants, promises as fs } from 'fs'
++import { constants, existsSync, promises as fs } from 'fs'
+ import { join } from 'path'
+ import { STATIC_MAX_AGE } from '../initializers/constants.js'
+ import { ClientHtml, sendHTML, serveIndexHTML } from '../lib/html/client-html.js'
+@@ -116,8 +116,18 @@ function serveServerTranslations (req: express.Request, res: express.Response) {
+     const completeLocale = getCompleteLocale(locale)
+     const completeFileLocale = buildFileLocale(completeLocale)
+ 
+-    const path = join(currentDir(import.meta.url), `../../../client/dist/locale/${file}.${completeFileLocale}.json`)
+-    return res.sendFile(path, { maxAge: STATIC_MAX_AGE.SERVER })
++    const localeDir = join(currentDir(import.meta.url), '../../../client/dist/locale')
++    const candidatePath = join(localeDir, `${file}.${completeFileLocale}.json`)
++    if (existsSync(candidatePath)) {
++      return res.sendFile(candidatePath, { maxAge: STATIC_MAX_AGE.SERVER })
++    }
++
++    const fallbackLocale = completeFileLocale.toLowerCase().startsWith('zh') &&
++      existsSync(join(localeDir, `${file}.zh-Hans-CN.json`))
++      ? 'zh-Hans-CN'
++      : 'en-US'
++
++    return res.sendFile(join(localeDir, `${file}.${fallbackLocale}.json`), { maxAge: STATIC_MAX_AGE.SERVER })
+   }
+ 
+   return res.status(HttpStatusCode.NOT_FOUND_404).end()
+diff --git a/server/core/lib/html/shared/page-html.ts b/server/core/lib/html/shared/page-html.ts
+index c8ecb90..82c2817 100644
+--- a/server/core/lib/html/shared/page-html.ts
++++ b/server/core/lib/html/shared/page-html.ts
+@@ -13,6 +13,7 @@ import { CONFIG } from '@server/initializers/config.js'
+ import { getDefaultRSSFeeds } from '@server/lib/rss.js'
+ import { getServerActor } from '@server/models/application/application.js'
+ import express from 'express'
++import { existsSync } from 'fs'
+ import { pathExists } from 'fs-extra/esm'
+ import { readFile } from 'fs/promises'
+ import { join } from 'path'
+@@ -142,7 +143,15 @@ export class PageHtml {
+       { cookie: req.cookies?.clientLanguage, paramLang, acceptLanguage: req.headers['accept-language'] }
+     )
+ 
+-    return join(root(), 'client', 'dist', buildFileLocale(lang), 'index.html')
++    const candidatePath = join(root(), 'client', 'dist', buildFileLocale(lang), 'index.html')
++    if (existsSync(candidatePath)) return candidatePath
++
++    if (lang.toLowerCase().startsWith('zh')) {
++      const zhFallbackPath = join(root(), 'client', 'dist', 'zh-Hans-CN', 'index.html')
++      if (existsSync(zhFallbackPath)) return zhFallbackPath
++    }
++
++    return join(root(), 'client', 'dist', buildFileLocale(getDefaultLocale()), 'index.html')
+   }
+ 
+   // ---------------------------------------------------------------------------

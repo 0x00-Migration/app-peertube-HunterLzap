@@ -2,6 +2,7 @@ node_modules/
 .acde/
 runtime-bins/
 peertube-dist/
+.dev-bins/
 .cache/
 *.log
 dev-data/

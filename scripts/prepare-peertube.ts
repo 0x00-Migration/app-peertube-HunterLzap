@@ -27,6 +27,11 @@ const RUNTIME_WORKSPACE_PACKAGES = [
   'typescript-utils'
 ] as const;
 
+const BILINGUAL_LOCALES: ReadonlyArray<readonly [key: string, lang: string]> = [
+  ['en', 'en-US'],
+  ['zh-Hans', 'zh-Hans-CN']
+];
+
 const CLIENT_LOCALES: ReadonlyArray<readonly [key: string, lang: string]> = [
   ['ar', 'ar'],
   ['ca', 'ca-ES'],
@@ -188,6 +193,18 @@ async function resolvePnpmCommand(): Promise<string[]> {
   return [bunBin, 'x', 'pnpm@10.12.1'];
 }
 
+type TargetPlatform = 'linux' | 'win32';
+
+/**
+ * Resolve target runtime platform (`linux` on Linux/CI or `--target=linux`, `win32` for local Windows dev).
+ */
+function resolveTargetPlatform(): TargetPlatform {
+  if (process.argv.includes('--target=linux') || process.env.CI === 'true') {
+    return 'linux';
+  }
+  return process.platform === 'win32' ? 'win32' : 'linux';
+}
+
 /**
  * Check whether a `.node` file is a Linux x86_64 ELF shared object.
  */
@@ -207,18 +224,54 @@ function isLinuxX64Elf(filePath: string): boolean {
 }
 
 /**
- * Verify that `peertube-dist/` has required runtime artifacts and no banned V8/nan native modules.
+ * Check whether a `.node` file is a Windows x86_64 PE binary.
  */
-function verifyPeerTubeDist(distDir: string): { nodeFileCount: number; totalFiles: number } {
+function isWindowsX64Pe(filePath: string): boolean {
+  try {
+    const fd = readFileSync(filePath);
+    if (fd.length < 64) return false;
+    if (fd[0] !== 0x4d || fd[1] !== 0x5a) return false; // 'MZ'
+    const peOffset = fd[0x3c] | (fd[0x3d] << 8) | (fd[0x3e] << 16) | (fd[0x3f] << 24);
+    if (peOffset <= 0 || peOffset + 6 >= fd.length) return false;
+    if (fd[peOffset] !== 0x50 || fd[peOffset + 1] !== 0x45 || fd[peOffset + 2] !== 0 || fd[peOffset + 3] !== 0) {
+      return false;
+    }
+    const machine = fd[peOffset + 4] | (fd[peOffset + 5] << 8);
+    return machine === 0x8664;
+  } catch {
+    return false;
+  }
+}
+
+function isAllowedWin32SharpNode(relPath: string, fullPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/');
+  return (
+    (normalized.includes('/@img/sharp-win32-x64/') || normalized.includes('/@img/sharp-libvips-win32-x64/')) &&
+    isWindowsX64Pe(fullPath)
+  );
+}
+
+/**
+ * Verify that `peertube-dist/` has required runtime artifacts and no banned V8/nan or WASM sharp modules.
+ */
+function verifyPeerTubeDist(
+  distDir: string,
+  targetPlatform: TargetPlatform = resolveTargetPlatform()
+): { nodeFileCount: number; totalFiles: number } {
+  const expectedSharpPkg = targetPlatform === 'win32' ? '@img/sharp-win32-x64' : '@img/sharp-linux-x64';
   const requiredFiles = [
     'dist/server.js',
     'client/dist/en-US/index.html',
+    'client/dist/zh-Hans-CN/index.html',
     'client/dist/standalone/videos/embed.html',
+    'client/dist/locale/server.en-US.json',
+    'client/dist/locale/server.zh-Hans-CN.json',
     'config/default.yaml',
     'package.json',
     'packages/node-utils/dist/path.js',
     'node_modules/@peertube/peertube-node-utils/dist/path.js',
-    'node_modules/bcryptjs/package.json'
+    'node_modules/bcryptjs/package.json',
+    `node_modules/${expectedSharpPkg}/package.json`
   ];
 
   for (const relPath of requiredFiles) {
@@ -226,6 +279,10 @@ function verifyPeerTubeDist(distDir: string): { nodeFileCount: number; totalFile
     if (!existsSync(fullPath)) {
       throw new Error(`Missing required PeerTube distribution artifact: ${relPath} (${fullPath})`);
     }
+  }
+
+  if (existsSync(join(distDir, 'node_modules/@img/sharp-wasm32'))) {
+    throw new Error('Disallowed sharp-wasm32 package found (deadlocks under Bun pthreads)');
   }
 
   const nodeModulesDir = join(distDir, 'node_modules');
@@ -265,8 +322,10 @@ function verifyPeerTubeDist(distDir: string): { nodeFileCount: number; totalFile
           violations.push(`Banned native binary found: ${rel}`);
           continue;
         }
-        if (!isLinuxX64Elf(fullPath)) {
-          violations.push(`Non-Linux-x64 native binary found: ${rel}`);
+        const allowed =
+          isLinuxX64Elf(fullPath) || (targetPlatform === 'win32' && isAllowedWin32SharpNode(rel, fullPath));
+        if (!allowed) {
+          violations.push(`Disallowed native binary for ${targetPlatform}: ${rel}`);
         }
       }
     }
@@ -354,10 +413,14 @@ async function buildPeerTubeServer(pnpmCmd: string[]): Promise<void> {
 }
 
 /**
- * Build PeerTube embed player and Angular production client across locales.
+ * Build PeerTube embed player and Angular production client (en-US + zh-Hans-CN by default).
  */
-async function buildPeerTubeClient(pnpmCmd: string[]): Promise<void> {
-  console.log('[build] building PeerTube embed player and Angular client...');
+async function buildPeerTubeClient(pnpmCmd: string[], buildAllLocales: boolean): Promise<void> {
+  const targetLocales = buildAllLocales ? CLIENT_LOCALES : BILINGUAL_LOCALES;
+  const ngConfig = buildAllLocales ? 'production' : 'production,en-zh-only';
+  console.log(
+    `[build] building PeerTube embed player and Angular client (${targetLocales.map(([, l]) => l).join(', ')})...`
+  );
   const clientDir = join(UPSTREAM_DIR, 'client');
   const clientDistDir = join(clientDir, 'dist');
   const playerDir = join(clientDir, 'src/standalone/player');
@@ -384,18 +447,18 @@ async function buildPeerTubeClient(pnpmCmd: string[]): Promise<void> {
       'ng',
       'build',
       '--configuration',
-      'production',
+      ngConfig,
       '--output-path',
       'dist/build',
       '--source-map=false'
     ],
     {
       cwd: clientDir,
-      env: { NODE_OPTIONS: '--max_old_space_size=8192' }
+      env: { NODE_OPTIONS: '--max-old-space-size=4096' }
     }
   );
 
-  for (const [key, lang] of CLIENT_LOCALES) {
+  for (const [key, lang] of targetLocales) {
     const srcLangDir = join(clientDistDir, 'build/browser', key);
     const dstLangDir = join(clientDistDir, lang);
     if (!existsSync(srcLangDir)) {
@@ -409,28 +472,42 @@ async function buildPeerTubeClient(pnpmCmd: string[]): Promise<void> {
 
   renameSync(join(clientDistDir, 'en-US/assets'), join(clientDistDir, 'assets'));
   rmSync(join(clientDistDir, 'build'), { recursive: true, force: true });
-  cpSync(join(clientDir, 'src/locale'), join(clientDistDir, 'locale'), { recursive: true });
+
+  const dstLocaleDir = join(clientDistDir, 'locale');
+  mkdirSync(dstLocaleDir, { recursive: true });
+  const allowedLocaleSuffixes = targetLocales.map(([, lang]) => `.${lang}.json`);
+  for (const entry of readdirSync(join(clientDir, 'src/locale'))) {
+    if (!entry.endsWith('.json')) continue;
+    if (!buildAllLocales && !allowedLocaleSuffixes.some((suffix) => entry.endsWith(suffix))) {
+      continue;
+    }
+    cpSync(join(clientDir, 'src/locale', entry), join(dstLocaleDir, entry));
+  }
 }
 
 /**
  * Remove files matching a predicate recursively under `rootDir`.
  */
-function pruneTree(rootDir: string, options: { pruneMapsAndDecls?: boolean; isNodeModules?: boolean }): void {
+function pruneTree(
+  rootDir: string,
+  options: { pruneMapsAndDecls?: boolean; isNodeModules?: boolean; targetPlatform?: TargetPlatform }
+): void {
   if (!existsSync(rootDir)) return;
+  const targetPlatform = options.targetPlatform ?? resolveTargetPlatform();
 
   const entries = readdirSync(rootDir, { withFileTypes: true });
   for (const entry of entries) {
     const fullPath = join(rootDir, entry.name);
 
     if (entry.isSymbolicLink()) {
-      if (options.isNodeModules && shouldPruneNodeModuleName(entry.name, rootDir)) {
+      if (options.isNodeModules && shouldPruneNodeModuleName(entry.name, rootDir, targetPlatform)) {
         rmSync(fullPath, { recursive: true, force: true });
       }
       continue;
     }
 
     if (entry.isDirectory()) {
-      if (options.isNodeModules && shouldPruneNodeModuleName(entry.name, rootDir)) {
+      if (options.isNodeModules && shouldPruneNodeModuleName(entry.name, rootDir, targetPlatform)) {
         rmSync(fullPath, { recursive: true, force: true });
         continue;
       }
@@ -451,14 +528,21 @@ function pruneTree(rootDir: string, options: { pruneMapsAndDecls?: boolean; isNo
     }
 
     if (options.isNodeModules && entry.name.endsWith('.node')) {
-      if (BANNED_NODE_BINARY_PATTERNS.some((re) => re.test(fullPath)) || !isLinuxX64Elf(fullPath)) {
+      const allowed =
+        !BANNED_NODE_BINARY_PATTERNS.some((re) => re.test(fullPath)) &&
+        (isLinuxX64Elf(fullPath) || (targetPlatform === 'win32' && isAllowedWin32SharpNode(fullPath, fullPath)));
+      if (!allowed) {
         rmSync(fullPath, { force: true });
       }
     }
   }
 }
 
-function shouldPruneNodeModuleName(entryName: string, parentDir: string): boolean {
+function shouldPruneNodeModuleName(
+  entryName: string,
+  parentDir: string,
+  targetPlatform: TargetPlatform
+): boolean {
   if (OPTIONAL_TORRENT_NATIVE_PACKAGES.has(entryName) || BANNED_NATIVE_PACKAGES.has(entryName)) {
     return true;
   }
@@ -466,7 +550,12 @@ function shouldPruneNodeModuleName(entryName: string, parentDir: string): boolea
     return true;
   }
   if (entryName.startsWith('sharp-') || entryName.startsWith('sharp-libvips-')) {
-    return !entryName.endsWith('linux-x64') && !entryName.endsWith('wasm32');
+    // Never keep wasm32 sharp builds (deadlocks Bun pthreads)
+    if (entryName.includes('wasm32')) {
+      return true;
+    }
+    const allowedSuffix = targetPlatform === 'win32' ? 'win32-x64' : 'linux-x64';
+    return !entryName.endsWith(allowedSuffix);
   }
   if (basename(parentDir) === 'prebuilds' && entryName !== 'linux-x64') {
     return true;
@@ -552,17 +641,17 @@ function linkWorkspaceRuntimePackages(distDir: string): void {
 /**
  * Assemble trimmed, symlink-free `peertube-dist/` directory.
  */
-async function assemblePeerTubeDist(pnpmCmd: string[]): Promise<void> {
-  console.log('[dist] assembling peertube-dist/...');
+async function assemblePeerTubeDist(pnpmCmd: string[], targetPlatform: TargetPlatform): Promise<void> {
+  console.log(`[dist] assembling peertube-dist/ for ${targetPlatform}...`);
   rmSync(PEERTUBE_DIST_DIR, { recursive: true, force: true });
   mkdirSync(PEERTUBE_DIST_DIR, { recursive: true });
 
   try {
-    // 1. Install hoisted production dependencies without symlinks or optional torrent addons
+    // 1. Install hoisted production dependencies without symlinks, optional torrent addons, or sharp-wasm32
     const upstreamPkg = JSON.parse(readFileSync(join(UPSTREAM_DIR, 'package.json'), 'utf8')) as Record<string, any>;
     const prodDeps: Record<string, string> = {};
     for (const [dep, ver] of Object.entries((upstreamPkg.dependencies ?? {}) as Record<string, string>)) {
-      if (!ver.startsWith('workspace:')) {
+      if (!ver.startsWith('workspace:') && dep !== '@img/sharp-wasm32') {
         prodDeps[dep] = ver;
       }
     }
@@ -576,6 +665,11 @@ async function assemblePeerTubeDist(pnpmCmd: string[]): Promise<void> {
     };
     writeFileSync(join(PEERTUBE_DIST_DIR, 'package.json'), `${JSON.stringify(installPkg, null, 2)}\n`, 'utf8');
 
+    const archFlags =
+      process.platform !== 'linux' && targetPlatform === 'linux'
+        ? ['--config.supported-architectures.os=linux', '--config.supported-architectures.cpu=x64']
+        : [];
+
     await runCommand(
       [
         ...pnpmCmd,
@@ -585,7 +679,8 @@ async function assemblePeerTubeDist(pnpmCmd: string[]): Promise<void> {
         '--prod',
         '--no-lockfile',
         '--ignore-scripts',
-        '--config.node-linker=hoisted'
+        '--config.node-linker=hoisted',
+        ...archFlags
       ],
       { cwd: PEERTUBE_DIST_DIR, env: { CI: 'true' } }
     );
@@ -614,8 +709,8 @@ async function assemblePeerTubeDist(pnpmCmd: string[]): Promise<void> {
     // 3. Copy compiled workspace packages and create physical @peertube/* package shims
     linkWorkspaceRuntimePackages(PEERTUBE_DIST_DIR);
 
-    // 4. Prune tests, sourcemaps, declarations, non-Linux-x64 native prebuilds, and dangling links
-    pruneTree(deployedNodeModules, { pruneMapsAndDecls: true, isNodeModules: true });
+    // 4. Prune tests, sourcemaps, declarations, non-target native prebuilds, and dangling links
+    pruneTree(deployedNodeModules, { pruneMapsAndDecls: true, isNodeModules: true, targetPlatform });
     removeDanglingSymlinks(deployedNodeModules);
   } catch (err) {
     rmSync(PEERTUBE_DIST_DIR, { recursive: true, force: true });
@@ -640,15 +735,50 @@ function measureDirBytes(dir: string): number {
   return total;
 }
 
+/**
+ * Check whether an existing `peertube-dist/` already satisfies verification and locale trimming mode.
+ */
+function isExistingDistReady(distDir: string, buildAllLocales: boolean, targetPlatform: TargetPlatform): boolean {
+  if (!existsSync(distDir)) return false;
+  try {
+    verifyPeerTubeDist(distDir, targetPlatform);
+  } catch {
+    return false;
+  }
+
+  if (!buildAllLocales) {
+    // Rebuild if an unpruned 41-locale client/dist or .xlf files are still present
+    if (existsSync(join(distDir, 'client/dist/fr-FR'))) return false;
+    const localeDir = join(distDir, 'client/dist/locale');
+    if (existsSync(localeDir) && readdirSync(localeDir).some((name) => name.endsWith('.xlf'))) {
+      return false;
+    }
+  }
+
+  return true;
+}
+
 async function main(): Promise<void> {
   const verifyOnly = process.argv.includes('--verify-only');
   const reuseBuild = process.argv.includes('--reuse-build');
+  const forceBuild = process.argv.includes('--force');
+  const buildAllLocales = process.env.PT_BUILD_ALL_LOCALES === '1';
+  const targetPlatform = resolveTargetPlatform();
 
   if (verifyOnly) {
-    const stats = verifyPeerTubeDist(PEERTUBE_DIST_DIR);
+    const stats = verifyPeerTubeDist(PEERTUBE_DIST_DIR, targetPlatform);
     const sizeMb = (measureDirBytes(PEERTUBE_DIST_DIR) / (1024 * 1024)).toFixed(1);
     console.log(
-      `[verify] peertube-dist OK (${stats.totalFiles} files, ${stats.nodeFileCount} Linux x64 .node modules, ${sizeMb} MB)`
+      `[verify] peertube-dist OK (${targetPlatform}, ${stats.totalFiles} files, ${stats.nodeFileCount} .node modules, ${sizeMb} MB)`
+    );
+    return;
+  }
+
+  if (!forceBuild && !reuseBuild && isExistingDistReady(PEERTUBE_DIST_DIR, buildAllLocales, targetPlatform)) {
+    const stats = verifyPeerTubeDist(PEERTUBE_DIST_DIR, targetPlatform);
+    const sizeMb = (measureDirBytes(PEERTUBE_DIST_DIR) / (1024 * 1024)).toFixed(1);
+    console.log(
+      `[prepare-peertube] already ready (${targetPlatform}, ${stats.totalFiles} files, ${stats.nodeFileCount} .node modules, ${sizeMb} MB); skipping rebuild`
     );
     return;
   }
@@ -680,22 +810,22 @@ async function main(): Promise<void> {
       });
 
       await buildPeerTubeServer(pnpmCmd);
-      await buildPeerTubeClient(pnpmCmd);
+      await buildPeerTubeClient(pnpmCmd, buildAllLocales);
     }
 
-    await assemblePeerTubeDist(pnpmCmd);
+    await assemblePeerTubeDist(pnpmCmd, targetPlatform);
   } finally {
-    // Keep upstream/pnpm-lock.yaml clean so submodule remains tidy after --no-frozen-lockfile
-    await runCommand(['git', '-C', UPSTREAM_DIR, 'checkout', '--', 'pnpm-lock.yaml'], {
+    // Restore upstream tracked files so submodule stays clean of patch/lockfile dirt after build
+    await runCommand(['git', '-C', UPSTREAM_DIR, 'checkout', '--', '.'], {
       capture: true,
       allowFailure: true
     });
   }
 
-  const stats = verifyPeerTubeDist(PEERTUBE_DIST_DIR);
+  const stats = verifyPeerTubeDist(PEERTUBE_DIST_DIR, targetPlatform);
   const sizeMb = (measureDirBytes(PEERTUBE_DIST_DIR) / (1024 * 1024)).toFixed(1);
   console.log(
-    `[done] peertube-dist ready (${stats.totalFiles} files, ${stats.nodeFileCount} Linux x64 .node modules, ${sizeMb} MB)`
+    `[done] peertube-dist ready (${targetPlatform}, ${stats.totalFiles} files, ${stats.nodeFileCount} .node modules, ${sizeMb} MB)`
   );
 }
 

@@ -2,9 +2,10 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import net from 'node:net';
-import { join } from 'node:path';
+import { join, resolve, sep } from 'node:path';
 import { gunzipSync, inflateSync } from 'node:zlib';
 
+import { handleAddonsApi } from './addons/router';
 import { writePeerTubeConfig } from './runtime/peertube-config';
 import { resolveAppPaths, type AppPaths } from './runtime/paths';
 import { startRuntimeServices, type RuntimeServicesInfo } from './runtime/services';
@@ -43,6 +44,18 @@ const HOP_BY_HOP_HEADERS = new Set([
   'upgrade',
 ]);
 
+const STRIPPED_CHILD_ENV_KEYS = [
+  'BUN_PRELOAD',
+  'BUN_OPTIONS',
+  'NODE_OPTIONS',
+  'ACDE_APP_CHANNEL',
+  'ACDE_APP_CONTROL',
+  'ACDE_APP_SOCKETS',
+  'PORT',
+  'BUN_PORT',
+  'NODE_PORT',
+];
+
 const listenPort = Number(process.env.PORT) || 9000;
 const state: HealthState = {
   ready: false,
@@ -53,18 +66,54 @@ const state: HealthState = {
 let appPaths: AppPaths | null = null;
 let runtimeInfo: RuntimeServicesInfo | null = null;
 let peertubeProc: ReturnType<typeof spawn> | null = null;
+let peertubeProcClosed = false;
 let peertubePort = 0;
 let peertubeBaseUrl = '';
 let shuttingDown = false;
 const recentLogs: string[] = [];
 
+function buildCleanChildEnv(extra: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env };
+  for (const key of STRIPPED_CHILD_ENV_KEYS) {
+    delete env[key];
+  }
+  return { ...env, ...extra };
+}
+
 function pushLog(line: string): void {
   const trimmed = line.trim();
   if (!trimmed) return;
   recentLogs.push(trimmed);
-  if (recentLogs.length > 40) {
+  if (recentLogs.length > 60) {
     recentLogs.shift();
   }
+}
+
+function createLineCollector(prefix: string, target: NodeJS.WriteStream) {
+  let pending = '';
+  return {
+    push(chunk: Buffer | string) {
+      const text = chunk.toString();
+      target.write(`${prefix}${text}`);
+      pending += text;
+      const parts = pending.split(/\r?\n/);
+      pending = parts.pop() ?? '';
+      for (const line of parts) {
+        pushLog(line);
+      }
+    },
+    flush() {
+      if (pending.trim()) {
+        pushLog(pending);
+      }
+      pending = '';
+    },
+  };
+}
+
+function formatRecentLogTail(limit = 25): string {
+  const tail = recentLogs.slice(-limit).join('\n');
+  return tail.length > 3000 ? tail.slice(-3000) : tail;
 }
 
 function escapeHtml(text: string): string {
@@ -208,6 +257,101 @@ function renderLoadingHtml(current: HealthState): string {
     const retryBtn = document.getElementById('retry-btn');
     retryBtn.addEventListener('click', () => location.reload());
 
+    async function mountReadyPage(html) {
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      const rawBaseHref = doc.querySelector('base')?.getAttribute('href') || '/';
+      const baseUrl = new URL(rawBaseHref, location.origin).href;
+      const resolveRelativeUrl = (val) => {
+        if (!val) return val;
+        const trimmed = val.trim();
+        if (
+          !trimmed ||
+          trimmed.startsWith('/') ||
+          trimmed.startsWith('#') ||
+          /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)
+        ) {
+          return val;
+        }
+        try {
+          return new URL(trimmed, baseUrl).href;
+        } catch {
+          return val;
+        }
+      };
+
+      for (const el of Array.from(doc.querySelectorAll('link[href], img[src]'))) {
+        if (el.hasAttribute('href')) {
+          el.setAttribute('href', resolveRelativeUrl(el.getAttribute('href')));
+        }
+        if (el.hasAttribute('src')) {
+          el.setAttribute('src', resolveRelativeUrl(el.getAttribute('src')));
+        }
+      }
+      for (const styleEl of Array.from(doc.querySelectorAll('style'))) {
+        if (styleEl.textContent) {
+          styleEl.textContent = styleEl.textContent.replace(
+            /url\(\s*(['"]?)([^'")]+)\1\s*\)/g,
+            (_m, q, inner) => 'url(' + q + resolveRelativeUrl(inner) + q + ')'
+          );
+        }
+      }
+
+      for (const attr of Array.from(document.documentElement.attributes)) {
+        document.documentElement.removeAttribute(attr.name);
+      }
+      for (const attr of Array.from(doc.documentElement.attributes)) {
+        document.documentElement.setAttribute(attr.name, attr.value);
+      }
+
+      const headScripts = Array.from(doc.head.querySelectorAll('script'));
+      const bodyScripts = Array.from(doc.body.querySelectorAll('script'));
+      for (const s of headScripts) s.remove();
+      for (const s of bodyScripts) s.remove();
+
+      const headNodes = Array.from(doc.head.childNodes).map((n) => document.importNode(n, true));
+      document.head.replaceChildren(...headNodes);
+
+      for (const attr of Array.from(document.body.attributes)) {
+        document.body.removeAttribute(attr.name);
+      }
+      for (const attr of Array.from(doc.body.attributes)) {
+        document.body.setAttribute(attr.name, attr.value);
+      }
+      const bodyNodes = Array.from(doc.body.childNodes).map((n) => document.importNode(n, true));
+      document.body.replaceChildren(...bodyNodes);
+
+      const queue = [
+        ...headScripts.map((s) => ({ node: s, parent: document.head })),
+        ...bodyScripts.map((s) => ({ node: s, parent: document.body })),
+      ];
+
+      for (const item of queue) {
+        const scriptEl = document.createElement('script');
+        for (const attr of Array.from(item.node.attributes)) {
+          const val = attr.name.toLowerCase() === 'src' ? resolveRelativeUrl(attr.value) : attr.value;
+          scriptEl.setAttribute(attr.name, val);
+        }
+        const rawSrc = item.node.getAttribute('src');
+        if (!rawSrc) {
+          scriptEl.textContent = item.node.textContent || '';
+        }
+        scriptEl.async = false;
+        await new Promise((resolveScript) => {
+          if (rawSrc) {
+            scriptEl.addEventListener('load', resolveScript, { once: true });
+            scriptEl.addEventListener('error', resolveScript, { once: true });
+          }
+          item.parent.appendChild(scriptEl);
+          if (!rawSrc) {
+            resolveScript();
+          }
+        });
+      }
+
+      document.dispatchEvent(new Event('DOMContentLoaded', { bubbles: true }));
+      window.dispatchEvent(new Event('load'));
+    }
+
     async function pollHealth() {
       try {
         const res = await fetch('/__acde/health', { cache: 'no-store' });
@@ -215,7 +359,16 @@ function renderLoadingHtml(current: HealthState): string {
         const data = await res.json();
         if (data.ready) {
           stageEl.textContent = stageLabels.ready;
-          location.reload();
+          // 避免触发 location.reload() 导致 acde_host 卸载页面并重启后端
+          const pageRes = await fetch(location.href, {
+            headers: { accept: 'text/html' },
+            cache: 'no-store',
+          });
+          if (!pageRes.ok) {
+            throw new Error('HTTP ' + pageRes.status);
+          }
+          const html = await pageRes.text();
+          await mountReadyPage(html);
           return;
         }
         stageEl.textContent = stageLabels[data.stage] || '正在启动 PeerTube...';
@@ -235,12 +388,26 @@ function renderLoadingHtml(current: HealthState): string {
 </html>`;
 }
 
-function getBridgeScriptPath(): string {
+const BRIDGE_STATIC_FILES = new Map<string, string>([
+  ['/__acde/bridge.js', 'bridge.js'],
+  ['/__acde/a11y.js', 'a11y.js'],
+  ['/__acde/actions.js', 'actions.js'],
+  ['/__acde/addons-panel.js', 'addons-panel.js'],
+]);
+
+function getBridgeAssetPath(fileName: string): string {
   if (appPaths) {
-    const candidate = join(appPaths.bundleRoot, 'src/bridge/bridge.js');
+    const candidate = join(appPaths.bundleRoot, 'src', 'bridge', fileName);
     if (existsSync(candidate)) return candidate;
   }
-  return join(import.meta.dir, 'bridge/bridge.js');
+  return join(import.meta.dir, 'bridge', fileName);
+}
+
+function resolveUpstreamHostHeader(incomingHost: string | null): string {
+  if (!incomingHost || /^(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?$/i.test(incomingHost)) {
+    return 'acde.local';
+  }
+  return incomingHost;
 }
 
 function cloneProxyRequestHeaders(source: Headers): Headers {
@@ -251,15 +418,10 @@ function cloneProxyRequestHeaders(source: Headers): Headers {
     headers.append(key, value);
   });
 
-  const incomingHost = source.get('host');
-  if (incomingHost) {
-    headers.set('host', incomingHost);
-    if (!headers.has('x-forwarded-host')) {
-      headers.set('x-forwarded-host', incomingHost);
-    }
-  } else {
-    headers.set('host', 'acde.local');
-    headers.set('x-forwarded-host', 'acde.local');
+  const effectiveHost = resolveUpstreamHostHeader(source.get('host'));
+  headers.set('host', effectiveHost);
+  if (!headers.has('x-forwarded-host')) {
+    headers.set('x-forwarded-host', effectiveHost);
   }
   if (!headers.has('x-forwarded-proto')) {
     headers.set('x-forwarded-proto', 'http');
@@ -290,24 +452,87 @@ function extractCspNonce(csp: string | null): string | null {
   return match ? match[1] : null;
 }
 
+const clientBundleCache = new Map<string, Uint8Array>();
+const clientBundleInflight = new Map<string, Promise<Uint8Array | null>>();
+
+function resolveClientBundleSource(pathname: string): string | null {
+  if (!appPaths) return null;
+  const isAngularEntry = /^\/client\/[A-Za-z0-9_-]+\/(?:main|polyfills)-[A-Za-z0-9_-]+\.js$/.test(pathname);
+  const isEmbedEntry = /^\/client\/standalone\/videos\/assets\/(?:embed|test-embed)-[A-Za-z0-9_-]+\.js$/.test(pathname);
+  if (!isAngularEntry && !isEmbedEntry) return null;
+
+  const clientDistRoot = resolve(appPaths.peertubeDistDir, 'client', 'dist');
+  const rel = pathname.slice('/client/'.length);
+  const candidate = resolve(clientDistRoot, rel);
+  if (!candidate.startsWith(clientDistRoot + sep)) return null;
+  if (!existsSync(candidate)) return null;
+  return candidate;
+}
+
+async function getBundledClientScript(pathname: string, sourceFile: string): Promise<Uint8Array | null> {
+  const cached = clientBundleCache.get(pathname);
+  if (cached) return cached;
+
+  const existing = clientBundleInflight.get(pathname);
+  if (existing) return existing;
+
+  const job = (async (): Promise<Uint8Array | null> => {
+    try {
+      const built = await Bun.build({
+        entrypoints: [sourceFile],
+        format: 'iife',
+        target: 'browser',
+        minify: true,
+        splitting: false,
+      });
+      if (!built.success || built.outputs.length === 0) {
+        console.warn('[server] 客户端模块转 IIFE 失败，回退透传:', pathname, built.logs);
+        return null;
+      }
+      const bytes = new Uint8Array(await built.outputs[0].arrayBuffer());
+      clientBundleCache.set(pathname, bytes);
+      return bytes;
+    } catch (err) {
+      console.warn('[server] 客户端模块转 IIFE 异常，回退透传:', pathname, err);
+      return null;
+    } finally {
+      clientBundleInflight.delete(pathname);
+    }
+  })();
+
+  clientBundleInflight.set(pathname, job);
+  return job;
+}
+
 function injectBridgeIntoHtml(html: string, cspHeader: string | null): string {
-  if (html.includes('/__acde/bridge.js')) {
-    return html;
+  // 1) libacde 禁止从 HTTP 后端加载 <script type="module" src="...">，将其转为 defer 经典脚本并剔除 modulepreload
+  let transformed = html.replace(/<link\b[^>]*\brel\s*=\s*["']modulepreload["'][^>]*>/gi, '');
+  transformed = transformed.replace(
+    /<script\b([^>]*\bsrc\s*=\s*["'][^"']+["'][^>]*)>/gi,
+    (full, attrs: string) => {
+      if (!/\btype\s*=\s*["']module["']/i.test(attrs)) return full;
+      const updatedAttrs = attrs.replace(/\btype\s*=\s*["']module["']/i, 'defer');
+      return `<script${updatedAttrs}>`;
+    }
+  );
+
+  if (transformed.includes('/__acde/bridge.js')) {
+    return transformed;
   }
   const nonce = extractCspNonce(cspHeader);
   const nonceAttr = nonce ? ` nonce="${escapeHtml(nonce)}"` : '';
-  const tag = `<script type="module" src="/__acde/bridge.js"${nonceAttr}></script>`;
+  const tag = `<script src="/__acde/bridge.js"${nonceAttr}></script>`;
 
-  const lower = html.toLowerCase();
+  const lower = transformed.toLowerCase();
   const bodyCloseIdx = lower.lastIndexOf('</body>');
   if (bodyCloseIdx !== -1) {
-    return `${html.slice(0, bodyCloseIdx)}${tag}${html.slice(bodyCloseIdx)}`;
+    return `${transformed.slice(0, bodyCloseIdx)}${tag}${transformed.slice(bodyCloseIdx)}`;
   }
   const headCloseIdx = lower.lastIndexOf('</head>');
   if (headCloseIdx !== -1) {
-    return `${html.slice(0, headCloseIdx)}${tag}${html.slice(headCloseIdx)}`;
+    return `${transformed.slice(0, headCloseIdx)}${tag}${transformed.slice(headCloseIdx)}`;
   }
-  return html;
+  return transformed;
 }
 
 async function decodeTextResponseBody(res: Response): Promise<string> {
@@ -330,6 +555,23 @@ function toSafeCloseCode(code: number | undefined): number {
 }
 
 async function handleProxyRequest(req: Request, url: URL): Promise<Response> {
+  if (req.method === 'GET' || req.method === 'HEAD') {
+    const entrySource = resolveClientBundleSource(url.pathname);
+    if (entrySource) {
+      const bundled = await getBundledClientScript(url.pathname, entrySource);
+      if (bundled) {
+        return new Response(req.method === 'HEAD' ? null : bundled, {
+          status: 200,
+          headers: {
+            'content-type': 'application/javascript; charset=utf-8',
+            'content-length': String(bundled.byteLength),
+            'cache-control': 'public, max-age=31536000, immutable',
+          },
+        });
+      }
+    }
+  }
+
   const targetUrl = `${peertubeBaseUrl}${url.pathname}${url.search}`;
   const reqHeaders = cloneProxyRequestHeaders(req.headers);
   const hasBody = req.method !== 'GET' && req.method !== 'HEAD' && req.body !== null;
@@ -394,12 +636,13 @@ const server = Bun.serve<WsProxyData>({
       });
     }
 
-    if (url.pathname === '/__acde/bridge.js') {
+    const bridgeFileName = BRIDGE_STATIC_FILES.get(url.pathname);
+    if (bridgeFileName) {
       if (req.method !== 'GET' && req.method !== 'HEAD') {
         return new Response('Method Not Allowed', { status: 405 });
       }
       try {
-        const script = await readFile(getBridgeScriptPath(), 'utf8');
+        const script = await readFile(getBridgeAssetPath(bridgeFileName), 'utf8');
         return new Response(req.method === 'HEAD' ? null : script, {
           status: 200,
           headers: {
@@ -409,7 +652,7 @@ const server = Bun.serve<WsProxyData>({
         });
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        return new Response(`// bridge load error: ${message}`, {
+        return new Response(`// bridge asset load error: ${message}`, {
           status: 500,
           headers: { 'content-type': 'application/javascript; charset=utf-8' },
         });
@@ -417,10 +660,27 @@ const server = Bun.serve<WsProxyData>({
     }
 
     if (url.pathname === '/__acde/api' || url.pathname.startsWith('/__acde/api/')) {
-      return Response.json(
-        { error: 'Not Implemented', message: 'P1 扩展接口尚未启用' },
-        { status: 501 }
-      );
+      if (!state.ready || !appPaths || !runtimeInfo || !peertubeBaseUrl) {
+        return Response.json(
+          { error: 'Service Unavailable', message: 'PeerTube 服务仍在启动中，请稍后重试' },
+          { status: 503, headers: { 'cache-control': 'no-store' } }
+        );
+      }
+      try {
+        return await handleAddonsApi(req, {
+          paths: appPaths,
+          ffmpegPath: runtimeInfo.ffmpegPath,
+          ffprobePath: runtimeInfo.ffprobePath,
+          peertubeBaseUrl,
+        });
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        console.error('[server] 扩展接口异常:', url.pathname, message);
+        return Response.json(
+          { error: 'Internal Server Error', message },
+          { status: 500 }
+        );
+      }
     }
 
     if (!state.ready) {
@@ -461,7 +721,7 @@ const server = Bun.serve<WsProxyData>({
         const val = req.headers.get(key);
         if (val) forwardHeaders[key] = val;
       }
-      forwardHeaders.host = req.headers.get('host') || 'acde.local';
+      forwardHeaders.host = resolveUpstreamHostHeader(req.headers.get('host'));
       if (bunServer.upgrade(req, { data: { targetUrl, protocols, forwardHeaders } })) {
         return undefined;
       }
@@ -555,6 +815,7 @@ async function allocateLoopbackPort(): Promise<number> {
   const probeScript =
     "const net=require('node:net');const s=net.createServer();s.listen(0,'127.0.0.1',()=>{console.log(s.address().port);s.close();});";
   const result = spawnSync(process.execPath, ['-e', probeScript], {
+    env: buildCleanChildEnv(),
     encoding: 'utf8',
     timeout: 5000,
   });
@@ -585,7 +846,10 @@ async function waitForPeerTubeReady(
       throw new Error('服务正在关闭');
     }
     if (proc.exitCode !== null || proc.signalCode !== null) {
-      const tail = recentLogs.slice(-12).join('\n');
+      if (!peertubeProcClosed) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+      }
+      const tail = formatRecentLogTail(30);
       throw new Error(
         `PeerTube 进程提前退出 (code=${proc.exitCode}, signal=${proc.signalCode})${tail ? `\n${tail}` : ''}`
       );
@@ -606,7 +870,7 @@ async function waitForPeerTubeReady(
     await new Promise((resolve) => setTimeout(resolve, 400));
   }
 
-  const tail = recentLogs.slice(-12).join('\n');
+  const tail = formatRecentLogTail(30);
   throw new Error(`等待 PeerTube 就绪超时 (${timeoutMs}ms)${tail ? `\n${tail}` : ''}`);
 }
 
@@ -693,41 +957,38 @@ async function bootstrap(): Promise<void> {
       throw new Error(`未找到 PeerTube 服务端入口: ${entryScript}`);
     }
 
+    peertubeProcClosed = false;
+    const childEnv = buildCleanChildEnv({
+      NODE_ENV: 'production',
+      NODE_CONFIG_DIR: configDir,
+      PT_INITIAL_ROOT_PASSWORD: process.env.PT_INITIAL_ROOT_PASSWORD || 'PeerTubeDopame2026!',
+      FFMPEG_PATH: runtimeInfo.ffmpegPath,
+      FFPROBE_PATH: runtimeInfo.ffprobePath,
+    });
+
     const child = spawn(process.execPath, [entryScript], {
       cwd: appPaths.peertubeDistDir,
-      env: {
-        ...process.env,
-        NODE_ENV: 'production',
-        NODE_CONFIG_DIR: configDir,
-        PT_INITIAL_ROOT_PASSWORD: process.env.PT_INITIAL_ROOT_PASSWORD || 'PeerTubeDopame2026!',
-        FFMPEG_PATH: runtimeInfo.ffmpegPath,
-        FFPROBE_PATH: runtimeInfo.ffprobePath,
-      },
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
     });
 
     peertubeProc = child;
 
-    child.stdout?.on('data', (chunk: Buffer | string) => {
-      const text = chunk.toString();
-      for (const line of text.split(/\r?\n/)) {
-        pushLog(line);
-      }
-      process.stdout.write(`[peertube] ${text}`);
-    });
+    const stdoutCollector = createLineCollector('[peertube] ', process.stdout);
+    const stderrCollector = createLineCollector('[peertube] ', process.stderr);
 
-    child.stderr?.on('data', (chunk: Buffer | string) => {
-      const text = chunk.toString();
-      for (const line of text.split(/\r?\n/)) {
-        pushLog(line);
-      }
-      process.stderr.write(`[peertube] ${text}`);
-    });
+    child.stdout?.on('data', (chunk: Buffer | string) => stdoutCollector.push(chunk));
+    child.stderr?.on('data', (chunk: Buffer | string) => stderrCollector.push(chunk));
+    child.stdout?.on('end', () => stdoutCollector.flush());
+    child.stderr?.on('end', () => stderrCollector.flush());
 
-    child.on('exit', (code, signal) => {
+    child.on('close', (code, signal) => {
+      stdoutCollector.flush();
+      stderrCollector.flush();
+      peertubeProcClosed = true;
       if (shuttingDown) return;
       if (state.ready) {
-        const tail = recentLogs.slice(-10).join('\n');
+        const tail = formatRecentLogTail(25);
         state.ready = false;
         state.stage = 'error';
         state.error = `PeerTube 意外退出 (code=${code}, signal=${signal})${tail ? `\n${tail}` : ''}`;

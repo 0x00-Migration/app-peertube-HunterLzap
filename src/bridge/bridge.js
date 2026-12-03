@@ -127,9 +127,75 @@
       .__acde-btn-primary:hover {
         background: #d95a07;
       }
+      .__acde-link-fab {
+        position: fixed;
+        left: 14px;
+        bottom: 14px;
+        z-index: 2147482000;
+        appearance: none;
+        border: 1px solid rgba(0, 0, 0, 0.14);
+        border-radius: 999px;
+        padding: 6px 12px;
+        font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+        font-size: 12px;
+        font-weight: 500;
+        line-height: 1.35;
+        cursor: pointer;
+        background: rgba(255, 255, 255, 0.92);
+        color: #18181b;
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.16);
+      }
+      .__acde-link-fab:hover {
+        background: #ffffff;
+        border-color: #f1680d;
+      }
+      @media (prefers-color-scheme: dark) {
+        .__acde-link-fab {
+          background: rgba(30, 30, 34, 0.92);
+          color: #f4f4f5;
+          border-color: rgba(255, 255, 255, 0.18);
+        }
+        .__acde-link-fab:hover {
+          background: #27272c;
+        }
+      }
+      .__acde-section {
+        margin-bottom: 14px;
+      }
+      .__acde-label {
+        display: block;
+        margin: 0 0 6px;
+        font-size: 12px;
+        font-weight: 600;
+        opacity: 0.85;
+      }
+      .__acde-row {
+        display: flex;
+        gap: 8px;
+        align-items: center;
+      }
+      .__acde-row .__acde-input {
+        margin: 0;
+        flex: 1 1 auto;
+        min-width: 0;
+      }
+      .__acde-hint {
+        margin: 8px 0 0;
+        font-size: 12px;
+        line-height: 1.45;
+        color: #d95a07;
+        min-height: 18px;
+      }
+      @media screen and (min-width: 601px) {
+        .menu-container.collapsed {
+          width: 50px !important;
+          max-width: 64px !important;
+        }
+      }
     `;
     (document.head || document.documentElement).appendChild(style);
   }
+  ensureStyles();
 
   function mountRoot() {
     return document.body || document.documentElement;
@@ -306,7 +372,36 @@
         return true;
       } catch {}
     }
-    return false;
+    try {
+      const textarea = document.createElement('textarea');
+      textarea.value = text;
+      textarea.setAttribute('readonly', '');
+      textarea.style.position = 'fixed';
+      textarea.style.opacity = '0';
+      mountRoot().appendChild(textarea);
+      textarea.select();
+      const ok = document.execCommand('copy');
+      textarea.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
+  function navigateSameOrigin(rawUrl) {
+    try {
+      const parsed = new URL(rawUrl, location.href);
+      const nextRelative = `${parsed.pathname}${parsed.search}${parsed.hash}`;
+      if (document.querySelector('my-root, my-app') && typeof history.pushState === 'function') {
+        history.pushState(null, '', nextRelative);
+        window.dispatchEvent(new PopStateEvent('popstate'));
+        return true;
+      }
+      location.assign(parsed.href);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async function openExternalLink(rawUrl) {
@@ -318,8 +413,7 @@
     }
 
     if (parsed.origin === location.origin) {
-      location.assign(parsed.href);
-      return true;
+      return navigateSameOrigin(parsed.href);
     }
 
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
@@ -334,8 +428,10 @@
         await openFn({ kind: 'open-link', url: parsed.href });
         return true;
       }
-    } catch {
-      // 未授予 openFiles 权限或非 Dopame OS 运行时环境，走下方温和提示
+    } catch (err) {
+      if (isAcdeRuntime) {
+        console.warn('[acde-bridge] 调用系统打开外部链接失败，降级为复制弹窗:', err);
+      }
     }
 
     if (!isAcdeRuntime && originalWindowOpen) {
@@ -357,6 +453,211 @@
       await tryCopyText(parsed.href);
     }
     return false;
+  }
+
+  function openShareLinkDialog() {
+    return enqueueDialog((resolve) => {
+      ensureStyles();
+      const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+
+      const backdrop = document.createElement('div');
+      backdrop.className = '__acde-backdrop';
+
+      const dialog = document.createElement('div');
+      dialog.className = '__acde-dialog';
+      dialog.setAttribute('role', 'dialog');
+      dialog.setAttribute('aria-modal', 'true');
+
+      const titleId = `__acde-share-title-${Date.now()}`;
+      const currentInputId = `__acde-current-url-${Date.now()}`;
+      const targetInputId = `__acde-target-url-${Date.now()}`;
+
+      const heading = document.createElement('h2');
+      heading.className = '__acde-title';
+      heading.id = titleId;
+      heading.textContent = '分享与链接跳转';
+      dialog.setAttribute('aria-labelledby', titleId);
+      dialog.appendChild(heading);
+
+      // 当前页链接复制区
+      const currentSection = document.createElement('div');
+      currentSection.className = '__acde-section';
+
+      const currentLabel = document.createElement('label');
+      currentLabel.className = '__acde-label';
+      currentLabel.htmlFor = currentInputId;
+      currentLabel.textContent = '当前页面链接';
+
+      const currentRow = document.createElement('div');
+      currentRow.className = '__acde-row';
+
+      const currentInput = document.createElement('input');
+      currentInput.id = currentInputId;
+      currentInput.type = 'text';
+      currentInput.className = '__acde-input';
+      currentInput.readOnly = true;
+      currentInput.value = location.href;
+
+      const copyBtn = document.createElement('button');
+      copyBtn.type = 'button';
+      copyBtn.className = '__acde-btn';
+      copyBtn.textContent = '复制';
+
+      currentRow.appendChild(currentInput);
+      currentRow.appendChild(copyBtn);
+      currentSection.appendChild(currentLabel);
+      currentSection.appendChild(currentRow);
+      dialog.appendChild(currentSection);
+
+      // 粘贴分享链接/站内路径跳转区
+      const targetSection = document.createElement('div');
+      targetSection.className = '__acde-section';
+
+      const targetLabel = document.createElement('label');
+      targetLabel.className = '__acde-label';
+      targetLabel.htmlFor = targetInputId;
+      targetLabel.textContent = '打开站内路径或分享链接';
+
+      const targetInput = document.createElement('input');
+      targetInput.id = targetInputId;
+      targetInput.type = 'text';
+      targetInput.className = '__acde-input';
+      targetInput.placeholder = '输入 /w/视频ID 或完整链接';
+
+      const hintEl = document.createElement('p');
+      hintEl.className = '__acde-hint';
+      hintEl.setAttribute('role', 'status');
+
+      targetSection.appendChild(targetLabel);
+      targetSection.appendChild(targetInput);
+      targetSection.appendChild(hintEl);
+      dialog.appendChild(targetSection);
+
+      const actions = document.createElement('div');
+      actions.className = '__acde-actions';
+
+      const closeBtn = document.createElement('button');
+      closeBtn.type = 'button';
+      closeBtn.className = '__acde-btn';
+      closeBtn.textContent = '关闭';
+
+      const openInAppBtn = document.createElement('button');
+      openInAppBtn.type = 'button';
+      openInAppBtn.className = '__acde-btn';
+      openInAppBtn.textContent = '站内路径打开';
+
+      const goBtn = document.createElement('button');
+      goBtn.type = 'button';
+      goBtn.className = '__acde-btn __acde-btn-primary';
+      goBtn.textContent = '打开链接';
+
+      actions.appendChild(closeBtn);
+      actions.appendChild(openInAppBtn);
+      actions.appendChild(goBtn);
+      dialog.appendChild(actions);
+      backdrop.appendChild(dialog);
+
+      let settled = false;
+      function cleanup(result) {
+        if (settled) return;
+        settled = true;
+        document.removeEventListener('keydown', onKeyDown, true);
+        backdrop.remove();
+        if (previousFocus && previousFocus.isConnected) {
+          try {
+            previousFocus.focus();
+          } catch {}
+        }
+        resolve(result);
+      }
+
+      function parseTargetInput() {
+        const raw = targetInput.value.trim();
+        if (!raw) {
+          hintEl.textContent = '请输入站内路径或完整链接';
+          return null;
+        }
+        try {
+          return new URL(raw, location.href);
+        } catch {
+          hintEl.textContent = '链接格式无效，请检查后重试';
+          return null;
+        }
+      }
+
+      copyBtn.addEventListener('click', async () => {
+        const ok = await tryCopyText(currentInput.value);
+        hintEl.textContent = ok ? '已复制当前页面链接' : '自动复制受限，请手动复制上方链接';
+        if (!ok) {
+          currentInput.focus();
+          currentInput.select();
+        }
+      });
+
+      openInAppBtn.addEventListener('click', () => {
+        const parsed = parseTargetInput();
+        if (!parsed) return;
+        cleanup(true);
+        navigateSameOrigin(`${location.origin}${parsed.pathname}${parsed.search}${parsed.hash}`);
+      });
+
+      goBtn.addEventListener('click', () => {
+        const parsed = parseTargetInput();
+        if (!parsed) return;
+        if (parsed.origin === location.origin) {
+          cleanup(true);
+          navigateSameOrigin(parsed.href);
+          return;
+        }
+        cleanup(true);
+        void openExternalLink(parsed.href);
+      });
+
+      function onKeyDown(event) {
+        if (event.key === 'Escape') {
+          event.preventDefault();
+          event.stopPropagation();
+          cleanup(false);
+        } else if (event.key === 'Enter' && event.target === targetInput) {
+          event.preventDefault();
+          event.stopPropagation();
+          goBtn.click();
+        }
+      }
+
+      closeBtn.addEventListener('click', () => cleanup(false));
+      backdrop.addEventListener('click', (event) => {
+        if (event.target === backdrop) cleanup(false);
+      });
+      document.addEventListener('keydown', onKeyDown, true);
+
+      mountRoot().appendChild(backdrop);
+      targetInput.focus();
+    });
+  }
+
+  function mountShareLinkLauncher() {
+    if (window.self !== window.top) return;
+    if (location.pathname.startsWith('/videos/embed')) return;
+    if (document.getElementById('__acde-share-link-btn')) return;
+
+    ensureStyles();
+    const btn = document.createElement('button');
+    btn.id = '__acde-share-link-btn';
+    btn.type = 'button';
+    btn.className = '__acde-link-fab';
+    btn.textContent = '分享 / 打开链接';
+    btn.setAttribute('aria-label', '打开分享链接或复制当前页面链接');
+    btn.addEventListener('click', () => {
+      void openShareLinkDialog();
+    });
+    mountRoot().appendChild(btn);
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', mountShareLinkLauncher, { once: true });
+  } else {
+    mountShareLinkLauncher();
   }
 
   // 处理站外链接与 target="_blank"（站内同窗口跳转，站外走系统浏览器或复制提示）
@@ -389,7 +690,7 @@
         void openExternalLink(parsed.href);
       } else if (opensNewTab) {
         event.preventDefault();
-        location.assign(parsed.href);
+        navigateSameOrigin(parsed.href);
       }
     },
     false
@@ -400,7 +701,7 @@
     try {
       const parsed = new URL(String(url), location.href);
       if (parsed.origin === location.origin) {
-        location.assign(parsed.href);
+        navigateSameOrigin(parsed.href);
         return window;
       }
       void openExternalLink(parsed.href);
@@ -410,12 +711,28 @@
     }
   };
 
+  // libacde 禁止直接 import('http://acde.local/...')，通过 fetch + Blob URL 加载本地扩展模块
+  async function importBlobModule(path) {
+    const res = await fetch(path, { cache: 'no-cache' });
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} while loading ${path}`);
+    }
+    const code = await res.text();
+    const blobUrl = URL.createObjectURL(new Blob([code], { type: 'text/javascript' }));
+    try {
+      return await import(blobUrl);
+    } finally {
+      URL.revokeObjectURL(blobUrl);
+    }
+  }
+
   // P1 扩展注册中心：不发起未就绪网络请求，供后续 P1 模块无侵入挂接
   const bridgeApi = {
     version: '1.0.0',
     confirm: window.__acdeConfirm,
     prompt: window.__acdePrompt,
     openExternalLink,
+    openShareLinkDialog,
     getRecentErrors: () => recentErrors.slice(),
     registerHook(name, handler) {
       if (!name || typeof handler !== 'function') return;
@@ -437,4 +754,33 @@
 
   window.__acdeBridge = bridgeApi;
   window.dispatchEvent(new CustomEvent('acde:bridge-ready', { detail: bridgeApi }));
+
+  // Zone.js 包装 libacde 的 ES6 class MutationObserver 时可能导致实例丢失 observe 方法，必要时回退原生构造器
+  try {
+    if (typeof window.MutationObserver === 'function') {
+      const probe = new window.MutationObserver(() => {});
+      if (typeof probe?.observe !== 'function' && typeof window.__zone_symbol__MutationObserver === 'function') {
+        window.MutationObserver = window.__zone_symbol__MutationObserver;
+      }
+    }
+  } catch {
+    if (typeof window.__zone_symbol__MutationObserver === 'function') {
+      window.MutationObserver = window.__zone_symbol__MutationObserver;
+    }
+  }
+
+  // 加载 P1 模块（无障碍语义增强、总管动作、4 个实用增强工具抽屉）
+  void importBlobModule('/__acde/a11y.js')
+    .then((mod) => mod?.initA11yEnhancer?.())
+    .catch((err) => recordError('bridge.load.a11y', err));
+
+  if (window.self === window.top && !location.pathname.startsWith('/videos/embed')) {
+    void importBlobModule('/__acde/actions.js')
+      .then((mod) => mod?.initAcdeActions?.())
+      .catch((err) => recordError('bridge.load.actions', err));
+
+    void importBlobModule('/__acde/addons-panel.js')
+      .then((mod) => mod?.initAddonsPanel?.())
+      .catch((err) => recordError('bridge.load.addonsPanel', err));
+  }
 })();

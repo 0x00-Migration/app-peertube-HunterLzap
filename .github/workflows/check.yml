@@ -40,14 +40,14 @@ jobs:
       - run: acdev --version
       - run: bun install --frozen-lockfile
       - name: Cache runtime downloads
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: .cache
           key: peertube-runtime-cache-${{ runner.os }}-${{ hashFiles('scripts/prepare-runtime.ts') }}
           restore-keys: |
             peertube-runtime-cache-${{ runner.os }}-
       - name: Cache upstream build
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: upstream
           key: peertube-upstream-${{ runner.os }}-${{ hashFiles('.gitmodules', 'patches/**', 'scripts/prepare-peertube.ts') }}
@@ -55,6 +55,7 @@ jobs:
       - run: bun run prepare:peertube
       - run: acdev check --platform linux
       - run: acdev build
+      - run: bun run smoke:linux
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: package-${{ github.sha }}
