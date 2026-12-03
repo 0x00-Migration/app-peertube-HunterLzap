@@ -1,0 +1,260 @@
+diff --git a/client/src/app/core/confirm/confirm.service.ts b/client/src/app/core/confirm/confirm.service.ts
+index 247b508..396a5e6 100644
+--- a/client/src/app/core/confirm/confirm.service.ts
++++ b/client/src/app/core/confirm/confirm.service.ts
+@@ -38,6 +38,15 @@ export class ConfirmService {
+     title = '',
+     options: Partial<Pick<ConfirmOptions, 'confirmButtonText' | 'cancelButtonText' | 'moreInfo'>> = {}
+   ) {
++    if (!this.showConfirm.observed) {
++      const acdeConfirm = (window as { __acdeConfirm?: (msg: string) => Promise<boolean> | boolean }).__acdeConfirm
++      if (typeof acdeConfirm === 'function') {
++        return Promise.resolve(acdeConfirm(message)).then(Boolean)
++      }
++
++      return Promise.resolve(false)
++    }
++
+     this.showConfirm.next({
+       type: 'confirm',
+       title,
+diff --git a/client/src/standalone/videos/test-embed.html b/client/src/standalone/videos/test-embed.html
+index 7f74dbe..023d38d 100644
+--- a/client/src/standalone/videos/test-embed.html
++++ b/client/src/standalone/videos/test-embed.html
+@@ -24,7 +24,7 @@
+       <div>
+         <button onclick="player.play()">Play</button>
+         <button onclick="player.pause()">Pause</button>
+-        <button onclick="player.seek(parseInt(prompt('Enter position to seek to (in seconds)')))">Seek</button>
++        <button onclick="(async () => { const v = typeof window.__acdePrompt === 'function' ? await window.__acdePrompt('Enter position to seek to (in seconds)') : (typeof window.prompt === 'function' ? window.prompt('Enter position to seek to (in seconds)') : null); if (v !== null) player.seek(parseInt(v, 10)) })()">Seek</button>
+         <button onclick="player.setVolume(0)">Mute</button>
+         <button onclick="player.setVolume(1)">Unmute</button>
+         <button onclick="player.playNextVideo()">Next video</button>
+diff --git a/config/default.yaml b/config/default.yaml
+index e71ee05..1838052 100644
+--- a/config/default.yaml
++++ b/config/default.yaml
+@@ -404,7 +404,7 @@ security:
+ 
+ tracker:
+   # If you disable the tracker, you disable the P2P on your PeerTube instance
+-  enabled: true
++  enabled: false
+   # Only handle requests on your videos
+   # If you set this to false it means you have a public tracker
+   # Then, it is possible that clients overload your instance with external torrents
+@@ -464,7 +464,7 @@ views:
+ 
+ # Used to get country location of views of local videos
+ geo_ip:
+-  enabled: true
++  enabled: false
+ 
+   country:
+     database_url: 'https://dbip.mirror.framasoft.org/files/dbip-country-lite-latest.mmdb'
+@@ -476,13 +476,13 @@ plugins:
+   # The website PeerTube will ask for available PeerTube plugins and themes
+   # This is an unmoderated plugin index, so only install plugins/themes you trust
+   index:
+-    enabled: true
++    enabled: false
+     check_latest_versions_interval: '4 hours' # How often you want to check new plugins/themes versions
+     url: 'https://packages.joinpeertube.org'
+ 
+ federation:
+   # Enable ActivityPub endpoints (inbox/outbox)
+-  enabled: true
++  enabled: false
+ 
+   # Prevent SSRF requests (requests to your internal network for example) by checking the request IP address
+   # More information about SSRF: https://portswigger.net/web-security/ssrf
+@@ -496,12 +496,12 @@ federation:
+ 
+     # Add a weekly job that cleans up remote AP interactions on local videos (shares, rates and comments)
+     # It removes objects that do not exist anymore, and potentially fix their URLs
+-    cleanup_remote_interactions: true
++    cleanup_remote_interactions: false
+ 
+ peertube:
+   check_latest_version:
+     # Check and notify admins of new PeerTube versions
+-    enabled: true
++    enabled: false
+     # You can use a custom URL if your want, that respect the format behind https://joinpeertube.org/api/v1/versions.json
+     url: 'https://joinpeertube.org/api/v1/versions.json'
+ 
+@@ -1113,13 +1113,13 @@ followers:
+   instance:
+     # Allow remote actors to follow your instance
+     # This setting is not retroactive: current followers of your instance will not be affected
+-    enabled: true
++    enabled: false
+     # Whether or not an administrator must manually validate a new follower
+     manual_approval: false
+   channels:
+     # Allow remote actors to follow channels/accounts of your instance
+     # This setting is not retroactive: current followers of local channels/accounts will not be affected
+-    enabled: true
++    enabled: false
+ 
+ followings:
+   instance:
+@@ -1176,7 +1176,7 @@ search:
+   # If enabled, the associated group will be able to "escape" from the instance follows
+   # That means they will be able to follow channels, watch videos, list videos of non followed instances
+   remote_uri:
+-    users: true
++    users: false
+     anonymous: false
+ 
+   # Use a third party index instead of your local index, only for search results
+@@ -1231,7 +1231,7 @@ client:
+ 
+     # Default scope option
+     # Available options: 'local' or 'federated'
+-    default_scope: 'federated'
++    default_scope: 'local'
+ 
+   menu:
+     login:
+@@ -1322,4 +1322,4 @@ email:
+ video_comments:
+   # Accept or not comments from remote instances
+   # This setting is not retroactive: current comments from remote platforms will not be deleted
+-  accept_remote_comments: true
++  accept_remote_comments: false
+diff --git a/server/core/lib/activitypub/send/shared/send-utils.ts b/server/core/lib/activitypub/send/shared/send-utils.ts
+index 5c33aba..7805279 100644
+--- a/server/core/lib/activitypub/send/shared/send-utils.ts
++++ b/server/core/lib/activitypub/send/shared/send-utils.ts
+@@ -1,4 +1,5 @@
+ import { Activity, ActivityAudience, ActivitypubHttpBroadcastPayload, ContextType } from '@peertube/peertube-models'
++import { CONFIG } from '@server/initializers/config.js'
+ import { ActorFollowHealthCache } from '@server/lib/actor-follow-health-cache.js'
+ import { getServerActor } from '@server/models/application/application.js'
+ import { VideoShareModel } from '@server/models/video/video-share.js'
+@@ -190,6 +191,8 @@ function broadcastTo (options: {
+   contextType: ContextType
+   parallelizable?: boolean // default to false
+ }) {
++  if (!CONFIG.FEDERATION.ENABLED) return undefined
++
+   const { uris, data, byActor, contextType, parallelizable } = options
+ 
+   if (uris.length === 0) return undefined
+@@ -243,6 +246,8 @@ function unicastTo (options: {
+   toActorUrl: string
+   contextType: ContextType
+ }) {
++  if (!CONFIG.FEDERATION.ENABLED) return
++
+   const { data, byActor, toActorUrl, contextType } = options
+ 
+   logger.debug('Creating unicast job.', { uri: toActorUrl })
+diff --git a/server/core/lib/activitypub/videos/federate.ts b/server/core/lib/activitypub/videos/federate.ts
+index c92d49d..c29652d 100644
+--- a/server/core/lib/activitypub/videos/federate.ts
++++ b/server/core/lib/activitypub/videos/federate.ts
+@@ -34,6 +34,8 @@ export function buildNonDuplicatedFederateVideoJob (options: FederateVideoJobOpt
+ // Deduplicate the job by video, so jobs scheduled here don't federate the same video in parallel
+ // `keepLastIfActive` also guarantees a change that occurred while the video was being federated is federated afterwards
+ export function scheduleVideoFederation (options: FederateVideoJobOptions & { transaction?: Transaction }) {
++  if (!CONFIG.FEDERATION.ENABLED) return
++
+   const { video, overriddenBy, transaction } = options
+ 
+   // Check federation possibility early
+@@ -61,6 +63,8 @@ export async function federateVideoIfNeeded (options: {
+   overriddenByActor?: MActor
+   transaction?: Transaction
+ }) {
++  if (!CONFIG.FEDERATION.ENABLED) return
++
+   const { video, overriddenByActor, transaction } = options
+ 
+   if (!canVideoBeFederated(video)) return
+diff --git a/server/core/lib/job-queue/job-queue.ts b/server/core/lib/job-queue/job-queue.ts
+index 9d0b251..d318c24 100644
+--- a/server/core/lib/job-queue/job-queue.ts
++++ b/server/core/lib/job-queue/job-queue.ts
+@@ -201,6 +201,15 @@ const jobTypes: JobType[] = [
+ const cancelableJobTypes: JobType[] = [ 'video-transcoding', 'video-transcription', 'video-studio-edition', 'generate-video-storyboard' ]
+ 
+ const silentFailure = new Set<JobType>([ 'activitypub-http-unicast' ])
++const federationJobTypes = new Set<JobType>([
++  'activitypub-cleaner',
++  'activitypub-follow',
++  'activitypub-http-broadcast',
++  'activitypub-http-broadcast-parallel',
++  'activitypub-http-fetcher',
++  'activitypub-http-unicast',
++  'activitypub-refresher'
++])
+ 
+ // Recommended by BullMQ: let ioredis retry forever so blocking commands are not rejected during a transient
+ // socket drop, and skip the ready check that would otherwise stall the reconnection
+@@ -396,7 +405,11 @@ class JobQueue {
+   }
+ 
+   createJob (options: CreateJobTypeAndPayload & CreateJobOptions | undefined) {
+-    if (!options) return
++    if (!options) return Promise.resolve(undefined)
++
++    if (!CONFIG.FEDERATION.ENABLED && federationJobTypes.has(options.type)) {
++      return Promise.resolve(undefined)
++    }
+ 
+     const queue: Queue = this.queues[options.type]
+     if (queue === undefined) {
+diff --git a/server/server.ts b/server/server.ts
+index b8b3faa..a2ecc31 100644
+--- a/server/server.ts
++++ b/server/server.ts
+@@ -312,11 +312,13 @@ async function startApplication () {
+   await installApplication()
+ 
+   // Check activity pub urls are valid
+-  checkActivityPubUrls()
+-    .catch(err => {
+-      logger.error('Error in ActivityPub URLs checker.', { err })
+-      process.exit(-1)
+-    })
++  if (CONFIG.FEDERATION.ENABLED) {
++    checkActivityPubUrls()
++      .catch(err => {
++        logger.error('Error in ActivityPub URLs checker.', { err })
++        process.exit(-1)
++      })
++  }
+ 
+   checkFFmpegVersion()
+     .catch(err => logger.error('Cannot check ffmpeg version', { err }))
+@@ -331,21 +333,21 @@ async function startApplication () {
+   ])
+ 
+   // Enable Schedulers
+-  ActorFollowScheduler.Instance.enable()
++  if (CONFIG.FEDERATION.ENABLED) ActorFollowScheduler.Instance.enable()
+   UpdateVideosScheduler.Instance.enable()
+   YoutubeDlUpdateScheduler.Instance.enable()
+-  VideosRedundancyScheduler.Instance.enable()
++  if (CONFIG.FEDERATION.ENABLED) VideosRedundancyScheduler.Instance.enable()
+   RemoveOldHistoryScheduler.Instance.enable()
+   RemoveOldStatsScheduler.Instance.enable()
+-  PluginsCheckScheduler.Instance.enable()
+-  PeerTubeVersionCheckScheduler.Instance.enable()
+-  AutoFollowIndexInstances.Instance.enable()
++  if (CONFIG.PLUGINS.INDEX.ENABLED) PluginsCheckScheduler.Instance.enable()
++  if (CONFIG.PEERTUBE.CHECK_LATEST_VERSION.ENABLED) PeerTubeVersionCheckScheduler.Instance.enable()
++  if (CONFIG.FEDERATION.ENABLED) AutoFollowIndexInstances.Instance.enable()
+   BlocklistSubscriptionsScheduler.Instance.enable()
+   WatchedWordsSubscriptionsScheduler.Instance.enable()
+   RemoveDanglingResumableUploadsScheduler.Instance.enable()
+   VideoChannelSyncLatestScheduler.Instance.enable()
+   VideoStatsBufferScheduler.Instance.enable()
+-  GeoIPUpdateScheduler.Instance.enable()
++  if (CONFIG.GEO_IP.ENABLED) GeoIPUpdateScheduler.Instance.enable()
+   RunnerJobWatchDogScheduler.Instance.enable()
+   RemoveExpiredUserExportsScheduler.Instance.enable()
+   UpdateTokenSessionScheduler.Instance.enable()

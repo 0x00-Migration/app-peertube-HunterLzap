@@ -1,0 +1,61 @@
+diff --git a/package.json b/package.json
+index 1f795df..2449675 100644
+--- a/package.json
++++ b/package.json
+@@ -128,7 +128,7 @@
+     "@uploadx/core": "^7.0.3",
+     "archiver": "^8.0.0",
+     "async-mutex": "^0.5.0",
+-    "bcrypt": "6.0.0",
++    "bcryptjs": "^3.0.3",
+     "bencode": "^4.0.1",
+     "bluebird": "^3.7.2",
+     "bullmq": "^6.3.4",
+@@ -207,7 +207,6 @@
+   "devDependencies": {
+     "@stylistic/eslint-plugin": "^5.10.0",
+     "@types/archiver": "^8.0.0",
+-    "@types/bcrypt": "^6.0.0",
+     "@types/bencode": "^4.0.0",
+     "@types/bluebird": "^3.5.42",
+     "@types/body-parser": "^1.19.6",
+diff --git a/pnpm-workspace.yaml b/pnpm-workspace.yaml
+index c5c696a..4b8a9a5 100644
+--- a/pnpm-workspace.yaml
++++ b/pnpm-workspace.yaml
+@@ -9,7 +9,6 @@ packages:
+ allowBuilds:
+   '@parcel/watcher': set this to true or false
+   '@swc/core': set this to true or false
+-  bcrypt: set this to true or false
+   bufferutil: set this to true or false
+   core-js: set this to true or false
+   edgedriver: set this to true or false
+@@ -34,7 +33,6 @@ minimumReleaseAge: 1440
+ onlyBuiltDependencies:
+   - '@parcel/watcher'
+   - '@swc/core'
+-  - bcrypt
+   - bufferutil
+   - core-js
+   - edgedriver
+diff --git a/server/core/helpers/peertube-crypto.ts b/server/core/helpers/peertube-crypto.ts
+index e47bbfd..3d93d8c 100644
+--- a/server/core/helpers/peertube-crypto.ts
++++ b/server/core/helpers/peertube-crypto.ts
+@@ -26,13 +26,13 @@ async function comparePassword (plainPassword: string, hashPassword: string) {
+     throw new Error('Cannot compare more than 72 bytes with bcrypt')
+   }
+ 
+-  const { compare } = await import('bcrypt')
++  const { compare } = await import('bcryptjs')
+ 
+   return compare(plainPassword, hashPassword)
+ }
+ 
+ async function cryptPassword (password: string) {
+-  const { genSalt, hash } = await import('bcrypt')
++  const { genSalt, hash } = await import('bcryptjs')
+ 
+   const salt = await genSalt(BCRYPT_SALT_SIZE)
+ 
